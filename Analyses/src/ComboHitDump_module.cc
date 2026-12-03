@@ -18,6 +18,13 @@
 // its hits are the flattened pairs (tch_tc, tch_hit) / (hsh_hs, hsh_hit), hit
 // being the index into the input ComboHitCollection. The collection names
 // for tc_coll / hs_coll are written to the "collections" tree at endJob.
+//
+// Calorimeter clusters (cl_*): every cluster of caloClusterTag, position of the
+// centre of gravity at the disk front face in the tracker frame (same frame as
+// the hits). Truth from CaloClusterTruthMatch: the SimParticle with the largest
+// energy deposit in the cluster (the particle that entered the calorimeter,
+// as CaloShowerSim records it), as an index into p_*. tc_cl gives the cluster
+// of each TimeCluster as an index into cl_* (-1 none, -2 another collection).
 ///////////////////////////////////////////////////////////////////////////////
 
 #include "art/Framework/Core/EDAnalyzer.h"
@@ -32,10 +39,15 @@
 #include "fhiclcpp/types/Sequence.h"
 #include "messagefacility/MessageLogger/MessageLogger.h"
 
+#include "Offline/CalorimeterGeom/inc/Calorimeter.hh"
 #include "Offline/DataProducts/inc/VirtualDetectorId.hh"
+#include "Offline/GeometryService/inc/GeomHandle.hh"
+#include "Offline/MCDataProducts/inc/CaloClusterMC.hh"
+#include "Offline/MCDataProducts/inc/CaloMCTruthAssns.hh"
 #include "Offline/MCDataProducts/inc/ProtonBunchIntensity.hh"
 #include "Offline/MCDataProducts/inc/StepPointMC.hh"
 #include "Offline/MCDataProducts/inc/StrawDigiMC.hh"
+#include "Offline/RecoDataProducts/inc/CaloCluster.hh"
 #include "Offline/RecoDataProducts/inc/ComboHit.hh"
 #include "Offline/RecoDataProducts/inc/HelixSeed.hh"
 #include "Offline/RecoDataProducts/inc/ProtonBunchTime.hh"
@@ -62,6 +74,8 @@ namespace mu2e {
       fhicl::Atom<std::string> pbiTag {Name("pbiTag"), Comment("ProtonBunchIntensity (empty: skip)"), "PBISim"};
       fhicl::Sequence<std::string> tcTags {Name("timeClusterTags"), Comment("TimeCluster collections; empty: all in the event"), std::vector<std::string>{}};
       fhicl::Sequence<std::string> hsTags {Name("helixSeedTags"), Comment("HelixSeed collections; empty: all in the event"), std::vector<std::string>{}};
+      fhicl::Atom<std::string> clTag {Name("caloClusterTag"), Comment("CaloCluster collection (empty: skip)"), "CaloClusterMaker"};
+      fhicl::Atom<std::string> clmcTag {Name("caloClusterMCTag"), Comment("CaloCluster -> CaloClusterMC truth Assns (empty: skip)"), "CaloClusterTruthMatch"};
       fhicl::Atom<bool> currentOnly {Name("currentProcessOnly"), Comment("with empty tag lists, take only collections made by this process (input-file trigger helices reference dropped hit collections)"), true};
     };
     using Parameters = art::EDAnalyzer::Table<Config>;
@@ -77,7 +91,7 @@ namespace mu2e {
     void clearEvent();
 
     art::InputTag _chTag, _sdmcTag;
-    std::string _vdTag, _pbtTag, _pbiTag;
+    std::string _vdTag, _pbtTag, _pbiTag, _clTag, _clmcTag;
     std::vector<std::string> _tcTags, _hsTags;
     bool _currentOnly;
     int _nbadhs = 0; // helix hits that could not be mapped back to the input hits
@@ -102,8 +116,12 @@ namespace mu2e {
     // particles
     std::vector<int> _ppdg, _pproc, _pgen, _pparent, _pparentpdg, _pkey, _pnch, _pnsh;
     std::vector<float> _ppx, _ppy, _ppz, _pt0, _pfront, _ptfront, _pmid;
+    // calorimeter clusters
+    int _ncl;
+    std::vector<int> _cldisk, _clsize, _clsplit, _clmcidx;
+    std::vector<float> _clx, _cly, _clz, _clt, _clterr, _cle, _cleerr, _clmcfrac, _clmce, _clmcpin, _clmct;
     // time clusters
-    std::vector<int> _tccoll, _tcnch, _tcnsh, _tccalo, _tchtc, _tchhit;
+    std::vector<int> _tccoll, _tcnch, _tcnsh, _tccalo, _tccl, _tchtc, _tchhit;
     std::vector<float> _tct0, _tct0err;
     // helix seeds
     std::vector<int> _hscoll, _hsnch, _hshel, _hsflag, _hshhs, _hshhit;
@@ -114,6 +132,7 @@ namespace mu2e {
     art::EDAnalyzer{config},
     _chTag(config().chTag()), _sdmcTag(config().sdmcTag()),
     _vdTag(config().vdTag()), _pbtTag(config().pbtTag()), _pbiTag(config().pbiTag()),
+    _clTag(config().clTag()), _clmcTag(config().clmcTag()),
     _tcTags(config().tcTags()), _hsTags(config().hsTags()), _currentOnly(config().currentOnly()) {}
 
   void ComboHitDump::beginJob() {
@@ -147,9 +166,17 @@ namespace mu2e {
     b("p_pfront", &_pfront); b("p_tfront", &_ptfront);   // |p| and time at the tracker front VD (-1: none)
     b("p_pmid", &_pmid);                                  // |p| at the tracker middle VD (-1: none)
     b("p_nch", &_pnch); b("p_nsh", &_pnsh);               // N combo hits it dominates, N its straw hits
+    // calorimeter clusters
+    b("ncl", &_ncl);
+    b("cl_disk", &_cldisk); b("cl_x", &_clx); b("cl_y", &_cly); b("cl_z", &_clz); // cog at the disk front face, tracker frame
+    b("cl_t", &_clt); b("cl_terr", &_clterr); b("cl_e", &_cle); b("cl_eerr", &_cleerr);
+    b("cl_size", &_clsize); b("cl_split", &_clsplit);
+    b("cl_mcidx", &_clmcidx);   // particle with the largest energy deposit (index into p_*), -1 if none
+    b("cl_mcfrac", &_clmcfrac); // its fraction of the cluster's true energy deposit
+    b("cl_mce", &_clmce); b("cl_mcpin", &_clmcpin); b("cl_mct", &_clmct); // its deposit, |p| entering the calo, earliest time
     // pattern recognition
     b("tc_coll", &_tccoll); b("tc_t0", &_tct0); b("tc_t0err", &_tct0err);
-    b("tc_nch", &_tcnch); b("tc_nsh", &_tcnsh); b("tc_calo", &_tccalo);
+    b("tc_nch", &_tcnch); b("tc_nsh", &_tcnsh); b("tc_calo", &_tccalo); b("tc_cl", &_tccl);
     b("tch_tc", &_tchtc); b("tch_hit", &_tchhit);
     b("hs_coll", &_hscoll); b("hs_t0", &_hst0); b("hs_rad", &_hsrad); b("hs_lam", &_hslam);
     b("hs_fz0", &_hsfz0); b("hs_cx", &_hscx); b("hs_cy", &_hscy);
@@ -202,10 +229,12 @@ namespace mu2e {
                     &_tcal, &_thv, &_totcal, &_tothv, &_dtime, &_ptime,
                     &_mcfrac, &_mcx, &_mcy, &_mcz, &_mct, &_mcpx, &_mcpy, &_mcpz,
                     &_ppx, &_ppy, &_ppz, &_pt0, &_pfront, &_ptfront, &_pmid,
+                    &_clx, &_cly, &_clz, &_clt, &_clterr, &_cle, &_cleerr, &_clmcfrac, &_clmce, &_clmcpin, &_clmct,
                     &_tct0, &_tct0err, &_hst0, &_hsrad, &_hslam, &_hsfz0, &_hscx, &_hscy}) v->clear();
     for (auto* v : {&_nsh, &_plane, &_panel, &_straw, &_mcidx, &_mcnoise, &_mcnsh,
                     &_ppdg, &_pproc, &_pgen, &_pparent, &_pparentpdg, &_pkey, &_pnch, &_pnsh,
-                    &_tccoll, &_tcnch, &_tcnsh, &_tccalo, &_tchtc, &_tchhit,
+                    &_cldisk, &_clsize, &_clsplit, &_clmcidx,
+                    &_tccoll, &_tcnch, &_tcnsh, &_tccalo, &_tccl, &_tchtc, &_tchhit,
                     &_hscoll, &_hsnch, &_hshel, &_hsflag, &_hshhs, &_hshhit}) v->clear();
     _flag.clear();
   }
@@ -313,6 +342,46 @@ namespace mu2e {
       _mcpx.push_back(mom.x()); _mcpy.push_back(mom.y()); _mcpz.push_back(mom.z());
     }
 
+    // calorimeter clusters (before the parent and VD loops, so their particles get filled there too)
+    _ncl = 0;
+    art::ProductID clPid;
+    if (!_clTag.empty()) {
+      art::Handle<CaloClusterCollection> clH;
+      if (event.getByLabel(art::InputTag(_clTag), clH)) {
+        clPid = clH.id();
+        GeomHandle<Calorimeter> cal;
+        _ncl = clH->size();
+        for (const auto& cl : *clH) {
+          const auto pos = cal->mu2eToTracker(cal->diskFFToMu2e(cl.diskID(), cl.cog3Vector()));
+          _cldisk.push_back(cl.diskID());
+          _clx.push_back(pos.x()); _cly.push_back(pos.y()); _clz.push_back(pos.z());
+          _clt.push_back(cl.time()); _clterr.push_back(cl.timeErr());
+          _cle.push_back(cl.energyDep()); _cleerr.push_back(cl.energyDepErr());
+          _clsize.push_back(cl.size()); _clsplit.push_back(cl.isSplit());
+          _clmcidx.push_back(-1);
+          for (auto* v : {&_clmcfrac, &_clmce, &_clmcpin, &_clmct}) v->push_back(0.);
+        }
+        art::Handle<CaloClusterMCTruthAssn> mcH;
+        if (!_clmcTag.empty() && event.getByLabel(art::InputTag(_clmcTag), mcH)) {
+          for (const auto& [clp, mcp] : *mcH) {
+            if (clp.id() != clPid || clp.key() >= _clx.size()) continue;
+            const size_t i = clp.key();
+            float etot = 0., emax = -1.;
+            const CaloEDepMC* dom = nullptr;
+            const auto edeps = mcp->energyDeposits();
+            for (const auto& ed : edeps) {
+              etot += ed.energyDep();
+              if (ed.energyDep() > emax && ed.sim().isNonnull()) { emax = ed.energyDep(); dom = &ed; }
+            }
+            if (!dom) continue;
+            _clmcidx[i] = particleIndex(dom->sim());
+            _clmcfrac[i] = etot > 0. ? emax / etot : 0.;
+            _clmce[i] = emax; _clmcpin[i] = dom->momentumIn(); _clmct[i] = dom->time();
+          }
+        }
+      }
+    }
+
     // parents among the particles of this event
     for (const auto& [sp, idx] : _pindex) {
       if (sp->parent().isNull()) continue;
@@ -355,6 +424,7 @@ namespace mu2e {
         _tct0.push_back(tc.t0().t0()); _tct0err.push_back(tc.t0().t0Err());
         _tcnch.push_back(tc.nhits()); _tcnsh.push_back(tc.nStrawHits());
         _tccalo.push_back(tc.hasCaloCluster());
+        _tccl.push_back(!tc.hasCaloCluster() ? -1 : tc.caloCluster().id() == clPid ? int(tc.caloCluster().key()) : -2);
         for (auto ih : tc.hits()) { _tchtc.push_back(itc); _tchhit.push_back(ih < chcol.size() ? int(ih) : -1); }
       }
     }
